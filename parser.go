@@ -539,15 +539,14 @@ func (p *Parser) commandArgsFollow(shape commandArgShape) bool {
 // MRI the parser has no warning channel, so the `ambiguous first argument`
 // warning is not emitted.
 func (p *Parser) relexSlashAsRegexp() {
-	if p.lx == nil || p.cur().Type != token.SLASH || !p.cur().SpaceBefore || !p.lx.HasAlt(p.pos) {
+	if p.lx == nil || p.cur().Type != token.SLASH || !p.cur().SpaceBefore || !p.lx.HasAlt(p.cur()) {
 		return
 	}
-	rest, lx, err := p.lx.Relex(p.pos)
+	toks, err := p.lx.Relex(p.toks, p.pos)
 	if err != nil {
 		p.fail("%s", err.Error())
 	}
-	p.toks = append(p.toks[:p.pos:p.pos], rest...)
-	p.lx = lx
+	p.toks = toks
 }
 
 func (p *Parser) skipNewlines() {

@@ -1,6 +1,7 @@
 package parser_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/go-ruby-parser/parser"
@@ -42,6 +43,28 @@ func TestRegexpCommandArgShape(t *testing.T) {
 	}
 	if rx.Source != "ab" || rx.Flags != "i" {
 		t.Errorf("got %q/%q, want ab/i", rx.Source, rx.Flags)
+	}
+}
+
+// Many regexp command arguments in one file stay linear (a relex re-lexes
+// only up to the point where the old lexing is rejoined).
+func TestRegexpCommandArgManyLines(t *testing.T) {
+	const n = 8000
+	prog, err := parser.Parse(strings.Repeat("p /ab/\n", n))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prog.Body) != n {
+		t.Fatalf("statements = %d, want %d", len(prog.Body), n)
+	}
+	for i, st := range prog.Body {
+		call, ok := st.(*ast.Call)
+		if !ok || len(call.Args) != 1 {
+			t.Fatalf("statement %d = %T, want a call with one argument", i, st)
+		}
+		if _, ok := call.Args[0].(*ast.RegexpLit); !ok {
+			t.Fatalf("statement %d argument = %T, want *ast.RegexpLit", i, call.Args[0])
+		}
 	}
 }
 
