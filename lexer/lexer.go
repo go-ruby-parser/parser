@@ -7,6 +7,8 @@
 package lexer
 
 import (
+	"errors"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -78,6 +80,163 @@ type Lexer struct {
 	// latches it so the newline after it is not suppressed as a continuation.
 	setterAssign        bool
 	pendingSetterAssign bool
+
+	// snaps holds, per `/` token position (line, column), a copy of the lexer
+	// taken just before a `/` that MRI's IS_SPCARG would read as a regexp
+	// argument (`p /ab/`) whenever the preceding bareword is NOT a local
+	// variable. The lexer cannot know that — the parser owns the scopes — so it
+	// lexes the `/` as division and keeps the alternative here; Relex re-lexes
+	// from it when the parser decides the name is a method (parse.y v4.0.5
+	// 11046-11063: `case '/'`). The map is shared by the snapshots and the
+	// re-lexing, which overwrite or delete the entry of every `/` they lex.
+	snaps map[slashKey]*Lexer
+	// fps holds, per token returned by Tokenize, the lexer state just after it
+	// (see Relex, which stops re-lexing where the state matches the old one).
+	fps []fingerprint
+	// forceRegexp makes a snapshot lex its `/` as a regexp opener.
+	forceRegexp bool
+	// unterminated is set by lexRegexp when the source ended before the closing `/`.
+	unterminated bool
+}
+
+// ErrUnterminatedRegexp is returned by Relex when the regexp argument has no
+// closing delimiter: MRI refuses such a program ("unterminated regexp meets end
+// of file"), where lexing it as division would silently accept it.
+var ErrUnterminatedRegexp = errors.New("unterminated regexp meets end of file; expected a closing delimiter")
+
+// slashKey is the source position of a `/` token (its Line and Col).
+type slashKey struct{ line, col int }
+
+// fingerprint is the lexer state just after a token: everything the lexing of
+// the rest of the source depends on. clean is false while a heredoc value or an
+// interpolation is open, whose slices are not compared.
+type fingerprint struct {
+	pos, line, col, htResume, htLines                                                 int
+	state                                                                             lexState
+	prevType                                                                          token.Type
+	prevBinary, prevFname, inFitemList, defNamePending, defNameJustRead, setterAssign bool
+	clean                                                                             bool
+}
+
+func (l *Lexer) fingerprint() fingerprint {
+	return fingerprint{
+		pos: l.pos, line: l.line, col: l.col, htResume: l.htResume, htLines: l.htLines,
+		state: l.state, prevType: l.prevType, prevBinary: l.prevBinary, prevFname: l.prevFname,
+		inFitemList: l.inFitemList, defNamePending: l.defNamePending,
+		defNameJustRead: l.defNameJustRead, setterAssign: l.setterAssign,
+		clean: len(l.pending) == 0 && len(l.interpBraces) == 0,
+	}
+}
+
+// HasAlt reports whether tok is a `/` that could instead open a regexp literal
+// argument (see snaps).
+func (l *Lexer) HasAlt(tok token.Token) bool {
+	_, ok := l.snaps[slashKey{tok.Line, tok.Col}]
+	return ok
+}
+
+// Relex re-lexes the source from the `/` token at toks[idx] as the opening of
+// a regexp literal and returns the token stream with that part replaced. Call it
+// only when HasAlt(toks[idx]); toks must be the stream this lexer produced (or
+// the result of an earlier Relex). The re-lexing stops as soon as the lexer is
+// in the same state, at the same token, as the old lexing was, and the old
+// tokens from there on are kept: re-lexing the whole rest of the source for each
+// call would make a file of many `p /x/` lines quadratic.
+func (l *Lexer) Relex(toks []token.Token, idx int) ([]token.Token, error) {
+	c := *l.snaps[slashKey{toks[idx].Line, toks[idx].Col}]
+	c.interpBraces = append([]int(nil), c.interpBraces...)
+	c.pending = append([]token.Token(nil), c.pending...)
+	var mid []token.Token
+	var midFps []fingerprint
+	end := len(toks) // the old tokens [idx, end) are replaced by mid
+	for {
+		t := c.next()
+		if c.unterminated {
+			return nil, ErrUnterminatedRegexp
+		}
+		fp := c.fingerprint()
+		mid = append(mid, t)
+		midFps = append(midFps, fp)
+		if t.Type == token.EOF {
+			break
+		}
+		if j := l.sameStateAt(toks, idx+1, t, fp); j >= 0 {
+			end = j + 1
+			break
+		}
+	}
+	l.fps = splice(l.fps, idx, end, midFps)
+	return splice(toks, idx, end, mid), nil
+}
+
+// sameStateAt returns the index, from lo on, of the old token that is t at the
+// same position with the same lexer state after it, or -1.
+func (l *Lexer) sameStateAt(toks []token.Token, lo int, t token.Token, fp fingerprint) int {
+	if !fp.clean {
+		return -1
+	}
+	n := len(toks) - lo
+	i := lo + sort.Search(n, func(k int) bool {
+		o := toks[lo+k]
+		return o.Line > t.Line || o.Line == t.Line && o.Col >= t.Col
+	})
+	if i < len(toks) && toks[i].Line == t.Line && toks[i].Col == t.Col && toks[i].Type == t.Type && l.fps[i] == fp {
+		return i
+	}
+	return -1
+}
+
+// splice replaces s[from:to] by mid, in place when the capacity allows it.
+func splice[T any](s []T, from, to int, mid []T) []T {
+	n := from + len(mid) + len(s) - to
+	if n > cap(s) {
+		out := make([]T, n, n+n/4)
+		copy(out, s[:from])
+		copy(out[from:], mid)
+		copy(out[from+len(mid):], s[to:])
+		return out
+	}
+	tail := len(s) - to
+	if n > len(s) {
+		s = s[:n]
+	}
+	copy(s[from+len(mid):from+len(mid)+tail], s[to:to+tail])
+	copy(s[from:], mid)
+	return s[:n]
+}
+
+// snapshot records the alternative lexing of the `/` about to be lexed.
+func (l *Lexer) snapshot(pos, line, col, slashLine, slashCol int) {
+	c := *l
+	c.interpBraces = append([]int(nil), l.interpBraces...)
+	c.pending = append([]token.Token(nil), l.pending...)
+	c.fps = nil
+	c.pos, c.line, c.col = pos, line, col
+	c.state = exprBegin
+	c.forceRegexp = true
+	if l.snaps == nil {
+		l.snaps = make(map[slashKey]*Lexer)
+		c.snaps = l.snaps
+	}
+	l.snaps[slashKey{slashLine, slashCol}] = &c
+}
+
+// slashAmbiguous reports whether the `/` at the cursor is in MRI's IS_SPCARG
+// position: right after a bareword (IDENT or CONST — EXPR_ARG/CMDARG), with a
+// space before and none after, and not the `/=` operator (parse.y checks that
+// first). Whether the bareword is a local variable decides the rest; see snaps.
+func (l *Lexer) slashAmbiguous(spaceBefore bool) bool {
+	if l.state != exprEnd || !spaceBefore || l.defNameJustRead {
+		return false
+	}
+	if l.prevType != token.IDENT && l.prevType != token.CONST {
+		return false
+	}
+	switch l.peek2() {
+	case ' ', '\t', '\n', '\r', '=', 0:
+		return false
+	}
+	return true
 }
 
 func New(src string) *Lexer {
@@ -123,6 +282,7 @@ func (l *Lexer) Tokenize() []token.Token {
 	for {
 		t := l.next()
 		toks = append(toks, t)
+		l.fps = append(l.fps, l.fingerprint())
 		if t.Type == token.EOF {
 			return toks
 		}
@@ -243,6 +403,7 @@ func (l *Lexer) lexToken() token.Token {
 		l.pending = l.pending[1:]
 		return t
 	}
+	startPos, startLine, startCol := l.pos, l.line, l.col
 	spaceBefore := l.skipSpaceAndComments()
 	line, col := l.line, l.col+1
 	mk := func(tt token.Type, lit string) token.Token {
@@ -250,9 +411,19 @@ func (l *Lexer) lexToken() token.Token {
 	}
 
 	c := l.peek()
+	if c == '/' && !l.forceRegexp {
+		if l.slashAmbiguous(spaceBefore) {
+			l.snapshot(startPos, startLine, startCol, line, col)
+		} else if l.snaps != nil {
+			delete(l.snaps, slashKey{line, col}) // a stale entry of an earlier lexing
+		}
+	}
 	switch {
 	case c == 0:
 		return mk(token.EOF, "")
+	case c == '/' && l.forceRegexp:
+		l.forceRegexp = false
+		return l.lexRegexp(spaceBefore, line, col)
 	case c == '/' && l.state == exprBegin && !l.atMethodName() &&
 		!(l.regexAmbiguousAfterValueKeyword() && spaceBefore && l.peek2() == ' '):
 		// At expression-begin position a '/' opens a regexp literal, not division
@@ -1153,6 +1324,7 @@ func (l *Lexer) lexRegexp(spaceBefore bool, line, col int) token.Token {
 	for {
 		c := l.peek()
 		if c == 0 {
+			l.unterminated = true
 			break // unterminated; emit what we have (parser will still build a literal)
 		}
 		if c == '/' {
