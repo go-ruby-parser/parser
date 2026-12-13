@@ -103,6 +103,9 @@ func (p *Parser) finishImplicitParams(s *scope, explicit []string) []string {
 
 // Parser holds parsing state.
 type Parser struct {
+	// lx is the lexer that produced toks; it keeps the alternative lexings of the
+	// `/` tokens that may open a regexp argument (see relexSlashAsRegexp).
+	lx     *lexer.Lexer
 	toks   []token.Token
 	pos    int
 	scopes []*scope
@@ -251,7 +254,8 @@ var parseHook func()
 // parse error rather than propagating to the caller.
 func Parse(src string) (prog *ast.Program, err error) {
 
-	toks := lexer.New(src).Tokenize()
+	lx := lexer.New(src)
+	toks := lx.Tokenize()
 	// One statement per source line is the dense case, and the lexer emits one
 	// NEWLINE per line (and per `;`), so the terminator count is a tight upper
 	// bound on the entries: sizing the map by it removes the rehash growth that
@@ -262,7 +266,7 @@ func Parse(src string) (prog *ast.Program, err error) {
 			terms++
 		}
 	}
-	p := &Parser{toks: toks, scopes: []*scope{newScope(true)}, argParenEnd: -1, lines: make(map[ast.Node]int, terms)}
+	p := &Parser{lx: lx, toks: toks, scopes: []*scope{newScope(true)}, argParenEnd: -1, lines: make(map[ast.Node]int, terms)}
 	defer func() {
 		if r := recover(); r != nil {
 			if pe, ok := r.(parseError); ok {
@@ -504,6 +508,9 @@ const (
 // position test comes first because it overrides the token shape entirely: in an
 // `arg_value` position the grammar offers no `command` alternative at all.
 func (p *Parser) commandArgsFollow(shape commandArgShape) bool {
+	if shape == cmdArgPlain || shape == cmdArgRecv || shape == cmdArgConst {
+		p.relexSlashAsRegexp()
+	}
 	if p.argOnly {
 		return false
 	}
@@ -520,6 +527,27 @@ func (p *Parser) commandArgsFollow(shape commandArgShape) bool {
 		return p.atHuggingStringArg()
 	}
 	return p.canStartCommandArg()
+}
+
+// relexSlashAsRegexp applies MRI's IS_SPCARG rule (parse.y v4.0.5 11046-11063,
+// `case '/'`): after a bareword that is not a local variable, a `/` with a space
+// before it and none after opens a regexp argument (`p /ab/.source`), not a
+// division. The lexer cannot see the scopes, so it lexed such a `/` as division
+// and kept the alternative; the callers of commandArgsFollow pass a shape that
+// says the name is a method, and only then is the rest of the stream re-lexed.
+// A local (`x = 4; p x /2`) never reaches here, so it stays a division. Unlike
+// MRI the parser has no warning channel, so the `ambiguous first argument`
+// warning is not emitted.
+func (p *Parser) relexSlashAsRegexp() {
+	if p.lx == nil || p.cur().Type != token.SLASH || !p.cur().SpaceBefore || !p.lx.HasAlt(p.pos) {
+		return
+	}
+	rest, lx, err := p.lx.Relex(p.pos)
+	if err != nil {
+		p.fail("%s", err.Error())
+	}
+	p.toks = append(p.toks[:p.pos:p.pos], rest...)
+	p.lx = lx
 }
 
 func (p *Parser) skipNewlines() {

@@ -7,6 +7,7 @@
 package lexer
 
 import (
+	"errors"
 	"strings"
 	"unicode/utf8"
 
@@ -78,6 +79,89 @@ type Lexer struct {
 	// latches it so the newline after it is not suppressed as a continuation.
 	setterAssign        bool
 	pendingSetterAssign bool
+
+	// snaps holds, per token index, a copy of the lexer taken just before a `/`
+	// that MRI's IS_SPCARG would read as a regexp argument (`p /ab/`) whenever
+	// the preceding bareword is NOT a local variable. The lexer cannot know that —
+	// the parser owns the scopes — so it lexes the `/` as division and keeps the
+	// alternative here; Relex re-lexes from it when the parser decides the name
+	// is a method (parse.y v4.0.5 11046-11063: `case '/'`).
+	snaps  map[int]*Lexer
+	tokIdx int // index of the token being lexed, set by Tokenize
+	// forceRegexp makes a snapshot lex its `/` as a regexp opener.
+	forceRegexp bool
+	// unterminated is set by lexRegexp when the source ended before the closing `/`.
+	unterminated bool
+}
+
+// ErrUnterminatedRegexp is returned by Relex when the regexp argument has no
+// closing delimiter: MRI refuses such a program ("unterminated regexp meets end
+// of file"), where lexing it as division would silently accept it.
+var ErrUnterminatedRegexp = errors.New("unterminated regexp meets end of file; expected a closing delimiter")
+
+// HasAlt reports whether the token at idx is a `/` that could instead open a
+// regexp literal argument (see snaps).
+func (l *Lexer) HasAlt(idx int) bool { _, ok := l.snaps[idx]; return ok }
+
+// Relex re-lexes the source from the `/` token at idx as the opening of a
+// regexp literal and returns the replacement for the token stream from idx on,
+// plus the lexer that now owns the later snapshots. Call it only when HasAlt(idx).
+func (l *Lexer) Relex(idx int) ([]token.Token, *Lexer, error) {
+	s := l.snaps[idx]
+	c := *s
+	c.interpBraces = append([]int(nil), s.interpBraces...)
+	c.pending = append([]token.Token(nil), s.pending...)
+	c.snaps = make(map[int]*Lexer)
+	for i, v := range l.snaps {
+		if i < idx {
+			c.snaps[i] = v
+		}
+	}
+	c.tokIdx = idx
+	t := c.next()
+	if c.unterminated {
+		return nil, l, ErrUnterminatedRegexp
+	}
+	toks := []token.Token{t}
+	for t.Type != token.EOF {
+		c.tokIdx = idx + len(toks)
+		t = c.next()
+		toks = append(toks, t)
+	}
+	return toks, &c, nil
+}
+
+// snapshot records the alternative lexing of the `/` about to be lexed.
+func (l *Lexer) snapshot(pos, line, col int) {
+	c := *l
+	c.interpBraces = append([]int(nil), l.interpBraces...)
+	c.pending = append([]token.Token(nil), l.pending...)
+	c.snaps = nil
+	c.pos, c.line, c.col = pos, line, col
+	c.state = exprBegin
+	c.forceRegexp = true
+	if l.snaps == nil {
+		l.snaps = make(map[int]*Lexer)
+	}
+	l.snaps[l.tokIdx] = &c
+}
+
+// slashAmbiguous reports whether the `/` at the cursor is in MRI's IS_SPCARG
+// position: right after a bareword (IDENT or CONST — EXPR_ARG/CMDARG), with a
+// space before and none after, and not the `/=` operator (parse.y checks that
+// first). Whether the bareword is a local variable decides the rest; see snaps.
+func (l *Lexer) slashAmbiguous(spaceBefore bool) bool {
+	if l.state != exprEnd || !spaceBefore || l.defNameJustRead {
+		return false
+	}
+	if l.prevType != token.IDENT && l.prevType != token.CONST {
+		return false
+	}
+	switch l.peek2() {
+	case ' ', '\t', '\n', '\r', '=', 0:
+		return false
+	}
+	return true
 }
 
 func New(src string) *Lexer {
@@ -121,6 +205,7 @@ func (l *Lexer) advance() byte {
 func (l *Lexer) Tokenize() []token.Token {
 	var toks []token.Token
 	for {
+		l.tokIdx = len(toks)
 		t := l.next()
 		toks = append(toks, t)
 		if t.Type == token.EOF {
@@ -243,6 +328,7 @@ func (l *Lexer) lexToken() token.Token {
 		l.pending = l.pending[1:]
 		return t
 	}
+	startPos, startLine, startCol := l.pos, l.line, l.col
 	spaceBefore := l.skipSpaceAndComments()
 	line, col := l.line, l.col+1
 	mk := func(tt token.Type, lit string) token.Token {
@@ -250,9 +336,15 @@ func (l *Lexer) lexToken() token.Token {
 	}
 
 	c := l.peek()
+	if c == '/' && !l.forceRegexp && l.slashAmbiguous(spaceBefore) {
+		l.snapshot(startPos, startLine, startCol)
+	}
 	switch {
 	case c == 0:
 		return mk(token.EOF, "")
+	case c == '/' && l.forceRegexp:
+		l.forceRegexp = false
+		return l.lexRegexp(spaceBefore, line, col)
 	case c == '/' && l.state == exprBegin && !l.atMethodName() &&
 		!(l.regexAmbiguousAfterValueKeyword() && spaceBefore && l.peek2() == ' '):
 		// At expression-begin position a '/' opens a regexp literal, not division
@@ -1153,6 +1245,7 @@ func (l *Lexer) lexRegexp(spaceBefore bool, line, col int) token.Token {
 	for {
 		c := l.peek()
 		if c == 0 {
+			l.unterminated = true
 			break // unterminated; emit what we have (parser will still build a literal)
 		}
 		if c == '/' {
